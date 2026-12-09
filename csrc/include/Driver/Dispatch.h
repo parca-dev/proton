@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 
 #include "Utility/Env.h"
+#include <atomic>
 #include <stdexcept>
 #include <string>
 
@@ -66,12 +67,18 @@
   template <>                                                                  \
   ExternLib::RetType FuncName<CheckSuccess>(DISPATCH_ARGS(__VA_ARGS__)) {      \
     typedef typename ExternLib::RetType (*FuncType##_t)(__VA_ARGS__);          \
-    static FuncType##_t func = nullptr;                                        \
     return Dispatch<ExternLib>::exec<CheckSuccess, FuncType##_t>(              \
-        func, #FuncType DISPATCH_VALS(__VA_ARGS__));                           \
+        FuncType##Dispatch DISPATCH_VALS(__VA_ARGS__));                        \
   }
 
+// A separate macro so that FuncType is macro-expanded first, as in
+// DEFINE_DISPATCH_TEMPLATE: cuda.h defines e.g. cuMemAlloc as cuMemAlloc_v2.
+#define DEFINE_DISPATCH_ENTRY(ExternLib, FuncType)                             \
+  static ::proton::DispatchEntry FuncType##Dispatch{                           \
+      #FuncType, &::proton::Dispatch<ExternLib>::lookup};
+
 #define DEFINE_DISPATCH(ExternLib, FuncName, FuncType, ...)                    \
+  DEFINE_DISPATCH_ENTRY(ExternLib, FuncType)                                   \
   DEFINE_DISPATCH_TEMPLATE(true, FuncName, ExternLib, FuncType, __VA_ARGS__)   \
   DEFINE_DISPATCH_TEMPLATE(false, FuncName, ExternLib, FuncType, __VA_ARGS__)
 
@@ -87,6 +94,33 @@ struct ExternLibBase {
   ExternLibBase(const ExternLibBase &) = delete;
   ExternLibBase &operator=(const ExternLibBase &) = delete;
   static inline void *lib{nullptr};
+};
+
+// One function called through Dispatch. DEFINE_DISPATCH defines one per
+// function and links it into a list at static initialization, so that
+// resolveDispatch() can look them all up before the first call.
+struct DispatchEntry {
+  DispatchEntry(const char *symbol, bool (*lookup)(DispatchEntry &))
+      : symbol(symbol), lookup(lookup), next(head()) {
+    head() = this;
+  }
+  DispatchEntry(const DispatchEntry &) = delete;
+  DispatchEntry &operator=(const DispatchEntry &) = delete;
+
+  const char *const symbol;
+  bool (*const lookup)(DispatchEntry &);
+  DispatchEntry *const next;
+  std::atomic<void *> fn{nullptr};
+  // Set once dlsym ran on the loaded library, whether or not it found the
+  // symbol, so a missing symbol is not looked up again.
+  std::atomic<bool> looked{false};
+
+  // Hidden: one list per shared object, even when another one in the process
+  // (another copy of Proton) defines the same functions.
+  __attribute__((visibility("hidden"))) static DispatchEntry *&head() {
+    static DispatchEntry *first = nullptr;
+    return first;
+  }
 };
 
 template <typename ExternLib> class Dispatch {
@@ -125,20 +159,39 @@ public:
     }
   }
 
+  // Looks up entry's symbol, loading the library first as a call would.
+  // Returns whether it was found; never throws.
+  static bool lookup(DispatchEntry &entry) noexcept {
+    if (!entry.looked.load(std::memory_order_acquire)) {
+      try {
+        init(ExternLib::name, &ExternLib::lib);
+      } catch (...) {
+        return false;
+      }
+      entry.fn.store(dlsym(ExternLib::lib, entry.symbol),
+                     std::memory_order_release);
+      entry.looked.store(true, std::memory_order_release);
+    }
+    return entry.fn.load(std::memory_order_acquire) != nullptr;
+  }
+
   template <bool CheckSuccess, typename FnT, typename... Args>
-  static typename ExternLib::RetType
-  exec(FnT &handler, const char *functionName, Args... args) {
-    init(ExternLib::name, &ExternLib::lib);
-    if (handler == nullptr) {
-      handler = reinterpret_cast<FnT>(dlsym(ExternLib::lib, functionName));
-      if (handler == nullptr) {
+  static typename ExternLib::RetType exec(DispatchEntry &entry, Args... args) {
+    void *fn = entry.fn.load(std::memory_order_acquire);
+    if (fn == nullptr) {
+      if (!entry.looked.load(std::memory_order_acquire)) {
+        init(ExternLib::name, &ExternLib::lib);
+        lookup(entry);
+        fn = entry.fn.load(std::memory_order_acquire);
+      }
+      if (fn == nullptr) {
         throw std::runtime_error("Failed to load " +
                                  std::string(ExternLib::name));
       }
     }
-    auto ret = handler(args...);
+    auto ret = reinterpret_cast<FnT>(fn)(args...);
     if constexpr (CheckSuccess) {
-      check(ret, functionName);
+      check(ret, entry.symbol);
     }
     return ret;
   }
@@ -162,6 +215,21 @@ public:
     return "";
   }
 };
+
+// Looks up every function defined with DEFINE_DISPATCH in this shared object,
+// loading each library as a first call would. dlopen and dlsym take the
+// dynamic loader's lock, so a first call made from a callback that runs while
+// another thread is inside dlopen can deadlock; after this, calls take no
+// loader lock. Returns how many functions were not found: calls to those
+// throw as before, and retry only if their library failed to load.
+inline int resolveDispatch() {
+  int missing = 0;
+  for (DispatchEntry *e = DispatchEntry::head(); e != nullptr; e = e->next) {
+    if (!e->lookup(*e))
+      missing++;
+  }
+  return missing;
+}
 
 } // namespace proton
 
