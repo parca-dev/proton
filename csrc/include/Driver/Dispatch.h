@@ -182,8 +182,8 @@ public:
       if (!entry.looked.load(std::memory_order_acquire)) {
         init(ExternLib::name, &ExternLib::lib);
         lookup(entry);
-        fn = entry.fn.load(std::memory_order_acquire);
       }
+      fn = entry.fn.load(std::memory_order_acquire);
       if (fn == nullptr) {
         throw std::runtime_error("Failed to load " +
                                  std::string(ExternLib::name));
